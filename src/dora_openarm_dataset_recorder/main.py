@@ -32,6 +32,8 @@ from numpy.typing import ArrayLike
 import shutil
 import yaml
 
+from .state_spool import StateSpool
+
 
 @dataclass
 class Episode:
@@ -82,6 +84,51 @@ class EpisodeWriter:
         self._final_directory = episodes_directory / str(self._episode.number)
         self._base_directory.mkdir(parents=True)
         self._published = False
+        self._state_spools = {}
+
+    def write_state(self, event_id, value, timestamp, metadata):
+        """Copy small state values out of Dora and stage bounded disk batches."""
+        row = {"timestamp": timestamp}
+        schema = [("timestamp", pa.timestamp("ns"))]
+        list_type = pa.list_(pa.float32())
+        if event_id.startswith("arm_"):
+            _, side, kind = event_id.split("_")
+            output = pathlib.Path("action" if kind == "action" else "obs")
+            output = output / "arms" / side / "state.parquet"
+            if isinstance(value, pa.StructArray) and "new_position" in value.type.names:
+                value = value.field("new_position")
+            fields = (
+                [
+                    name
+                    for name in value.type.names
+                    if name in {"qpos", "qvel", "qtorque", "pose"}
+                ]
+                if isinstance(value, pa.StructArray)
+                else ["qpos"]
+            )
+            for name in fields:
+                # np.array owns its data; Arrow slices would retain the original
+                # Dora message and prevent the transport allocation being reused.
+                row[name] = extract_values(value, name)
+                schema.append((name, list_type))
+            if kind == "action":
+                for name in ("chunk_id", "blended_chunk_id"):
+                    row[name] = metadata.get(name)
+                    schema.append((name, pa.string()))
+        else:
+            kind = event_id.removeprefix("elevation_")
+            output = pathlib.Path("action" if kind == "action" else "obs")
+            output = output / "lifter" / "elevation.parquet"
+            row["value"] = np.array(value, dtype=np.float32)
+            schema.append(("value", list_type))
+        schema = pa.schema(schema)
+        spool = self._state_spools.get(output)
+        if spool is None:
+            spool = StateSpool(self._base_directory / ".state-spool" / event_id, schema)
+            self._state_spools[output] = spool
+        elif schema != spool.schema:
+            raise ValueError(f"State schema changed during an episode: {event_id}")
+        spool.append(row)
 
     def write_camera_image(self, name, image, timestamp, format):
         """Write an image from a camera."""
@@ -139,8 +186,14 @@ class EpisodeWriter:
             )
         if self._episode.policy_chunks:
             self._write_policy_chunks()
+        for output, spool in self._state_spools.items():
+            spool.write_to(self._base_directory / output)
         os.replace(self._base_directory, self._final_directory)
         self._published = True
+
+    def discard_state_spool(self):
+        """Remove staged batches only after the dataset metadata has committed."""
+        shutil.rmtree(self._final_directory / ".state-spool", ignore_errors=True)
 
     def cancel(self):
         """Cancel this episode."""
@@ -321,6 +374,8 @@ class DatasetWriter:
             if writer is not None:
                 writer.rollback_publish()
             raise
+        if writer is not None:
+            writer.discard_state_spool()
 
     def update_metadata(self, payload):
         """Merge dataset metadata from a command payload."""
@@ -770,33 +825,13 @@ def main():
                     if key in event["metadata"]:
                         execution[key] = event["metadata"][key]
         if event_id.startswith("arm_"):
-            value = event["value"]
-            if isinstance(value, pa.StructArray) and "new_position" in value.type.names:
-                value = value.field("new_position")
-
-            # arm_right_action ->
-            # right_action
-            key_prefix = event_id.removeprefix("arm_")
-            # right_action ->
-            # right_actions
-            values_key = f"{key_prefix}s"
-            getattr(episode, values_key).append(value)
-            # right_action ->
-            # right_action_timestamps
-            timestamps_key = f"{key_prefix}_timestamps"
-            getattr(episode, timestamps_key).append(timestamp)
-            if event_id in {"arm_right_action", "arm_left_action"}:
-                getattr(episode, f"{key_prefix}_chunk_ids").append(
-                    event["metadata"].get("chunk_id")
-                )
-                getattr(episode, f"{key_prefix}_blended_chunk_ids").append(
-                    event["metadata"].get("blended_chunk_id")
-                )
+            episode_writer.write_state(
+                event_id, event["value"], timestamp, event["metadata"]
+            )
         elif event_id.startswith("elevation_"):
-            # elevation_observation -> elevation_observations, elevation_observation_timestamps
-            # elevation_action -> elevation_actions, elevation_action_timestamps
-            getattr(episode, f"{event_id}s").append(event["value"])
-            getattr(episode, f"{event_id}_timestamps").append(timestamp)
+            episode_writer.write_state(
+                event_id, event["value"], timestamp, event["metadata"]
+            )
         elif event_id.startswith("camera_"):
             name = event_id.removeprefix("camera_")
             image = event["value"]

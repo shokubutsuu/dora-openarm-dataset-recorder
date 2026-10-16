@@ -45,6 +45,21 @@ Dataset format 0.5.0 adds nullable `chunk_id` and `blended_chunk_id` columns to 
 Parquet files, plus `policy/chunks.parquet`. Episode files written by 0.4.0 remain valid;
 readers should treat absent chunk columns as null.
 
+## Recording memory
+
+The live recorder copies the small arm/lifter numeric fields out of incoming Dora
+Arrow buffers immediately. Each state stream buffers at most 512 rows, then writes
+a batch below `episodes/.partial-<id>/.state-spool/`. This prevents a long episode
+from retaining all transport buffers in RAM. Camera images continue to be written
+as they arrive.
+
+Completion assembles the same `state.parquet` / `elevation.parquet` files one batch
+at a time. Staged batches are removed after dataset metadata commits; they remain
+available for retry if completion fails. Cancellation removes the partial episode,
+including staged batches. This does not change the dataset schema or timestamps.
+Policy chunks and their execution metadata still accumulate until episode end;
+this change bounds the high-frequency state buffers, not every episode structure.
+
 ## Legacy evaluation metadata
 
 Runtime commands no longer patch historical episodes. Convert an older rollout that has
