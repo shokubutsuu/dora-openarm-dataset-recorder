@@ -344,3 +344,75 @@ def test_locked_arm_field_does_not_affect_other_inputs(run_events):
         table = pq.read_table(episode / path)
         assert table["timestamp"].cast(pa.int64()).to_pylist() == [MESSAGE_NS]
     assert (episode / "cameras" / "head" / f"{MESSAGE_NS}.jpg").is_file()
+
+
+def camera(timestamp):
+    return {
+        "type": "INPUT",
+        "id": "camera_head",
+        "value": pa.array([1], type=pa.uint8()),
+        "metadata": {"timestamp": timestamp, "encoding": "jpg"},
+    }
+
+
+def chunk(attempt):
+    return {
+        "type": "INPUT",
+        "id": "policy_chunk",
+        "value": pa.array([{"qpos": [0.0]}]),
+        "metadata": {
+            "episode_attempt_id": attempt,
+            "chunk_id": "c",
+            "timestamp": 1,
+            "interval": 1,
+        },
+    }
+
+
+def test_a_stopped_episode_takes_no_more_data_and_can_still_be_finished(run_events):
+    start = command("start")
+    start["metadata"]["episode_attempt_id"] = "a"
+    episodes = run_events(
+        [
+            command("stop"),  # nothing is active: must not freeze what comes next
+            start,
+            camera(1),
+            command("stop"),
+            camera(2),
+            chunk("a"),
+            command("fail"),
+            command("start", 1),
+            camera(3),
+            command("success", 1),
+        ]
+    )
+    frames = {
+        number: [path.stem for path in (episodes / number / "cameras/head").iterdir()]
+        for number in ("0", "1")
+    }
+    assert frames == {"0": ["1"], "1": ["3"]}
+    assert not list((episodes / "0").rglob("chunks.parquet"))
+
+
+def test_a_judged_episode_takes_no_more_data_when_publishing_fails(
+    run_events, monkeypatch
+):
+    finish, failures = recorder.DatasetWriter.finish_episode, [OSError("disk full")]
+
+    def flaky(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(recorder.DatasetWriter, "finish_episode", flaky)
+    episodes = run_events(
+        [
+            command("start"),
+            camera(1),
+            command("fail"),
+            command("start", 1),  # refused: the first one is still open
+            camera(2),
+            command("fail"),
+        ]
+    )
+    assert [path.stem for path in (episodes / "0/cameras/head").iterdir()] == ["1"]

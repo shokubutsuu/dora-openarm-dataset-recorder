@@ -126,7 +126,7 @@ following exact names and prefixes:
 
 | Input | Required | Purpose | Important metadata |
 | --- | --- | --- | --- |
-| `command` | Required for lifecycle control | `start/success/fail/cancel/metadata/quit` | Optional `payload` |
+| `command` | Required for lifecycle control | `start/stop/success/fail/cancel/metadata/quit` | Optional `payload` |
 | `arm_right_action` | Optional | Final right-arm action | `timestamp`, optional chunk fields |
 | `arm_left_action` | Optional | Final left-arm action | `timestamp`, optional chunk fields |
 | `arm_*_observation` | Optional | Arm observation | Locked `observation_timestamp` or legacy `timestamp` |
@@ -191,6 +191,7 @@ complete business object; the fallback exists for older generic callers.
 | Command | While idle | While recording | Data result |
 | --- | --- | --- | --- |
 | `start` | Creates an episode and `.partial-<id>` | Returns an error and leaves the current episode active | Does not write an episode result |
+| `stop` | Succeeds as a no-op | Takes no more data; the episode stays active until `success`, `fail`, `cancel` or `quit` | None yet |
 | `success` | Returns an error | Completes with `success: true` | Publishes the directory and appends a metadata result |
 | `fail` | Returns an error | Completes with `success: false` | Publishes the directory and appends a metadata result |
 | `cancel` | Succeeds as a no-op | Deletes the partial directory and returns to idle | Does not append a metadata result |
@@ -330,6 +331,12 @@ Different streams use different storage strategies:
 When `episode is None`, ordinary action, observation, and camera events are
 ignored and do not update the deduplication cache. `command` and `ker_metadata`
 are not subject to this restriction.
+
+`stop` freezes the active episode: later action, observation, camera and policy-chunk
+events are ignored, as if no episode were active. Use it when the robot stops before
+somebody has decided the result, so that the recording ends with the motion. It is
+optional: an episode can be completed without it. `success` and `fail` freeze it, too, so
+an episode that could not be published gains nothing while it waits for the next try.
 
 ### 5.3 Success or Fail
 

@@ -18,6 +18,7 @@ using `timestamp`; observation-field selection is independent.
 The `command` input uses a small lifecycle vocabulary:
 
 - `start`, `success`, `fail`, `cancel`, `quit`
+- `stop`: the open episode takes no more data and waits for `success`, `fail`, `cancel` or `quit`
 - `metadata` for dataset-level annotations
 
 Extensible data is a JSON object in the Dora event metadata key `payload`. `start`

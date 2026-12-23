@@ -665,6 +665,7 @@ def main():
     dataset_writer = DatasetWriter(args.directory, args.name, metadata)
     episode = None
     episode_writer = None
+    frozen = False  # the active episode takes no more data and waits to be finished
     last_action_timestamps = {}
     arm_observation_timestamp_key = None
 
@@ -699,8 +700,11 @@ def main():
                     candidate_writer = dataset_writer.create_episode_writer(candidate)
                     episode = candidate
                     episode_writer = candidate_writer
+                    frozen = False
                     last_action_timestamps.clear()
                     result_episode_id = episode.number
+                elif command == "stop":
+                    frozen = True
                 elif command in ("success", "fail"):
                     if episode is None:
                         raise ValueError("no episode is active")
@@ -708,6 +712,7 @@ def main():
                     if not isinstance(episode_metadata, dict):
                         raise ValueError("episode metadata must be an object")
                     episode.success = command == "success"
+                    frozen = True  # it is judged: also when publishing fails and it stays open
                     dataset_writer.finish_episode(
                         episode,
                         episode_metadata,
@@ -761,6 +766,7 @@ def main():
         if event_id == "policy_chunk":
             if (
                 episode is not None
+                and not frozen
                 and event["metadata"].get("episode_attempt_id") == episode.attempt_id
             ):
                 event_metadata = event["metadata"]
@@ -801,7 +807,7 @@ def main():
                     f"{event_id} is missing locked timestamp field {timestamp_key!r}"
                 )
 
-        if episode is None:
+        if episode is None or frozen:
             continue
         timestamp = event["metadata"][timestamp_key]
         if isinstance(timestamp, datetime.datetime):
